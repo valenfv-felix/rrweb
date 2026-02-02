@@ -695,36 +695,53 @@ function serializeElementNode(
     const image = n as HTMLImageElement;
     const imageSrc: string =
       image.currentSrc || image.getAttribute('src') || '<unknown-src>';
-    const priorCrossOrigin = image.crossOrigin;
-    const recordInlineImage = () => {
-      image.removeEventListener('load', recordInlineImage);
+
+    // Helper to draw an image to canvas and get dataURL
+    const copyImageToDataURL = (img: HTMLImageElement): string | null => {
       try {
-        canvasService!.width = image.naturalWidth;
-        canvasService!.height = image.naturalHeight;
-        canvasCtx!.drawImage(image, 0, 0);
-        attributes.rr_dataURL = canvasService!.toDataURL(
+        canvasService!.width = img.naturalWidth;
+        canvasService!.height = img.naturalHeight;
+        canvasCtx!.drawImage(img, 0, 0);
+        return canvasService!.toDataURL(
           dataURLOptions.type,
           dataURLOptions.quality,
         );
-      } catch (err) {
-        if (image.crossOrigin !== 'anonymous') {
-          image.crossOrigin = 'anonymous';
-          if (image.complete && image.naturalWidth !== 0)
-            recordInlineImage(); // too early due to image reload
-          else image.addEventListener('load', recordInlineImage);
-          return;
-        } else {
-          console.warn(
-            `Cannot inline img src=${imageSrc}! Error: ${err as string}`,
-          );
-        }
-      }
-      if (image.crossOrigin === 'anonymous') {
-        priorCrossOrigin
-          ? (attributes.crossOrigin = priorCrossOrigin)
-          : image.removeAttribute('crossorigin');
+      } catch {
+        return null;
       }
     };
+
+    // Try with a transient CORS-enabled image (doesn't modify live DOM)
+    const tryWithCorsImage = () => {
+      const corsImage = new Image();
+      corsImage.crossOrigin = 'anonymous';
+      corsImage.onload = () => {
+        const dataURL = copyImageToDataURL(corsImage);
+        if (dataURL) {
+          attributes.rr_dataURL = dataURL;
+        } else {
+          console.warn(
+            `Cannot inline img src=${imageSrc}! Canvas still tainted after CORS retry.`,
+          );
+        }
+      };
+      corsImage.onerror = () => {
+        console.warn(`Cannot inline img src=${imageSrc}! CORS request failed.`);
+      };
+      corsImage.src = imageSrc;
+    };
+
+    const recordInlineImage = () => {
+      image.removeEventListener('load', recordInlineImage);
+      const dataURL = copyImageToDataURL(image);
+      if (dataURL) {
+        attributes.rr_dataURL = dataURL;
+      } else {
+        // Canvas was tainted - try with a transient CORS image
+        tryWithCorsImage();
+      }
+    };
+
     // The image content may not have finished loading yet.
     if (image.complete && image.naturalWidth !== 0) recordInlineImage();
     else image.addEventListener('load', recordInlineImage);

@@ -299,6 +299,79 @@ iframe.contentDocument.querySelector('center').clientHeight
     );
   });
 
+  it('does not break images when CORS fails (issue #904)', async () => {
+    // Start a second server WITHOUT CORS headers
+    const noCorsServer = await new Promise<http.Server>((resolve) => {
+      const s = http.createServer((req, res) => {
+        const pathname = path.join(
+          __dirname,
+          'images',
+          'rrweb-favicon-20x20.png',
+        );
+        try {
+          const data = fs.readFileSync(pathname);
+          res.setHeader('Content-type', 'image/png');
+          // Intentionally NO Access-Control-Allow-Origin header
+          res.end(data);
+        } catch {
+          res.statusCode = 404;
+          res.end();
+        }
+      });
+      s.listen().on('listening', () => resolve(s));
+    });
+    const noCorsURL = getServerURL(noCorsServer);
+
+    const page: puppeteer.Page = await browser.newPage();
+    await page.goto('about:blank');
+    await page.setContent(`
+      <html>
+        <body>
+          <img id="test-img" src="${noCorsURL}/image.png" />
+        </body>
+      </html>
+    `);
+    await page.waitForSelector('img', { timeout: 1000 });
+    await waitForRAF(page);
+
+    // Verify image loaded successfully before snapshot
+    const beforeSnapshot = await page.evaluate(() => {
+      const img = document.getElementById('test-img') as HTMLImageElement;
+      return {
+        crossOrigin: img.crossOrigin,
+        naturalWidth: img.naturalWidth,
+        complete: img.complete,
+      };
+    });
+    expect(beforeSnapshot.naturalWidth).toBeGreaterThan(0);
+
+    // Take snapshot with inlineImages - this will fail CORS
+    await page.evaluate(`${code}
+      window.snapshot = rrwebSnapshot.snapshot(document, {
+        inlineImages: true,
+      });
+    `);
+    await waitForRAF(page);
+    await waitForRAF(page); // extra wait for any async retry
+
+    // Verify image element is NOT broken after snapshot
+    const afterSnapshot = await page.evaluate(() => {
+      const img = document.getElementById('test-img') as HTMLImageElement;
+      return {
+        crossOrigin: img.crossOrigin,
+        naturalWidth: img.naturalWidth,
+        complete: img.complete,
+      };
+    });
+
+    // The fix ensures crossOrigin is not permanently set to 'anonymous'
+    expect(afterSnapshot.crossOrigin).toBe(beforeSnapshot.crossOrigin);
+    // Image should still be displayable
+    expect(afterSnapshot.naturalWidth).toBeGreaterThan(0);
+
+    await noCorsServer.close();
+  });
+
   it('correctly saves blob:images offline', async () => {
     const page: puppeteer.Page = await browser.newPage();
 
